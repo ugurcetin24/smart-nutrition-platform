@@ -4,6 +4,8 @@
 // Usage: node tools/dev-seed/seed-demo.mjs [--api http://localhost:5052]
 // Re-running is safe: an account that already logs in is reused and its data is not duplicated.
 import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 
 const API = process.argv.includes('--api') ? process.argv[process.argv.indexOf('--api') + 1] : 'http://localhost:5052'
 const CONTAINER = 'smart-nutrition-postgres'
@@ -17,6 +19,34 @@ const CLIENTS = [
   { email: 'zeynep.danisan@limely.test', name: 'Zeynep Kaya', startKg: 61.5, trend: -0.1, waist: 70, fat: 25.3 },
 ]
 const DAYS = 14
+// Presentation extras: pending items the demo consumes (reject/accept), so there are spares for a rehearsal.
+const APPLICANTS = [
+  { email: 'elif.basvuru@limely.test', name: 'Elif Aydın', license: 'Sentetik başvuru: diploma ve oda kaydı (yerel demo).' },
+  { email: 'kerem.basvuru@limely.test', name: 'Kerem Arslan', license: 'Sentetik başvuru: lisans belgesi eksik (yerel demo).' },
+  { email: 'selin.basvuru@limely.test', name: 'Selin Koç', license: 'Sentetik başvuru: uzmanlık belgesi (yerel demo).' },
+]
+const REQUESTERS = [
+  { email: 'deniz.danisan@limely.test', name: 'Deniz Öztürk' },
+  { email: 'burak.danisan@limely.test', name: 'Burak Şahin' },
+]
+// Lab history for the first client (Mert): two older manual reports with the analytes of the
+// allowlisted synthetic PDF below, so "Raporlar arası karşılaştırma" has several points per analyte.
+const LAB_HISTORY = [
+  { daysAgo: 150, labName: 'Sentetik Demo Laboratuvarı (geçmiş)', values: { '2345-7': 108, '2160-0': 0.95, '1742-6': 41, '1920-8': 36, '2951-2': 141, '2885-2': 68.1 } },
+  { daysAgo: 75, labName: 'Sentetik Demo Laboratuvarı (geçmiş)', values: { '2345-7': 99, '2160-0': 0.9, '1742-6': 29, '1920-8': 27, '2951-2': 140, '2885-2': 69.5 } },
+]
+const HISTORY_ANALYTES = {
+  '2345-7': ['Glukoz (Açlık)', 'mg/dL', '74 - 106', 74, 106], '2160-0': ['Kreatinin (Serum)', 'mg/dL', '0,55 - 1,10', 0.55, 1.1],
+  '1742-6': ['ALT (Alanin Aminotransferaz)', 'U/L', '0 - 35', 0, 35], '1920-8': ['AST (Aspartat Aminotransferaz)', 'U/L', '0 - 32', 0, 32],
+  '2951-2': ['Sodyum', 'mmol/L', '136 - 145', 136, 145], '2885-2': ['Total Protein', 'g/L', '64 - 83', 64, 83],
+}
+// Allowlisted synthetic PDFs (lab-synthetic-documents.json), uploaded as the client like the mobile app does.
+// Two copies with the same analytes: one to analyse live, one spare / analysed beforehand as plan B.
+const ROOT = fileURLToPath(new URL('../../', import.meta.url))
+const LAB_PDFS = [
+  { file: 'output/u13-gemini-comparison/diverse/inputs/01-biochemistry-grid.pdf', labName: 'Limely Demo Lab · Biyokimya (PDF)', daysAgo: 3 },
+  { file: 'output/u13-gemini-comparison/diverse/inputs/09-colored-highlight.pdf', labName: 'Limely Demo Lab · Biyokimya yedek (PDF)', daysAgo: 2 },
+]
 
 const FOODS = {
   breakfast: [
@@ -200,6 +230,68 @@ async function seedLab(dietitian, clientId, index) {
     body: { clientId, labName: 'Sentetik Demo Laboratuvarı', collectedDate: dateOnly(dayAt(10, 0)), results } })
 }
 
+async function seedLabHistory(dietitian, clientId) {
+  const existing = (await all(`/api/v1/dietitian/clients/${clientId}/lab-reports`, dietitian.token)).items
+  if (existing.some((x) => x.labName === LAB_HISTORY[0].labName)) return console.log('  geçmiş tahliller zaten var, atlandı')
+  for (const { daysAgo, labName, values } of LAB_HISTORY) {
+    const results = Object.entries(values).map(([testCode, value]) => {
+      const [testName, unit, rawReference, low, high] = HISTORY_ANALYTES[testCode]
+      return { testCode, testName, unit, value, rawValue: String(value).replace('.', ','), rawReference, referenceLow: low, referenceHigh: high, dateKind: 'collection' }
+    })
+    await call('POST', '/api/v1/lab-reports', { token: dietitian.token, body: { clientId, labName, collectedDate: dateOnly(dayAt(daysAgo, 0)), results } })
+  }
+  console.log(`  ${LAB_HISTORY.length} geçmiş tahlil eklendi (karşılaştırma için)`)
+}
+
+async function uploadLabPdfs(client) {
+  const mine = (await all('/api/v1/lab-reports', client.token)).items
+  for (const { file, labName, daysAgo } of LAB_PDFS) {
+    if (mine.some((x) => x.labName === labName)) { console.log(`  PDF zaten yüklü: ${labName}`); continue }
+    const form = new FormData()
+    form.append('labName', labName)
+    form.append('collectedDate', dateOnly(dayAt(daysAgo, 0)))
+    form.append('document', new Blob([readFileSync(ROOT + file)], { type: 'application/pdf' }), file.split('/').pop())
+    const res = await fetch(API + '/api/v1/lab-reports', { method: 'POST', headers: { Authorization: `Bearer ${client.token}` }, body: form })
+    const text = await res.text()
+    if (res.status !== 201) throw new Error(`PDF yüklenemedi (${labName}) -> ${res.status} ${text.slice(0, 300)}`)
+    const status = JSON.parse(text).document?.status
+    console.log(`  PDF yüklendi: ${labName} (belge durumu: ${status})`)
+  }
+}
+
+async function seedTemplate(dietitian) {
+  const title = 'Dengeli kilo verme · 1800 kcal'
+  const list = (await call('GET', '/api/v1/nutrition-plan-templates?page=1&pageSize=50', { token: dietitian.token })).data
+  if (list.items.some((x) => x.title === title)) return console.log('şablon zaten var, atlandı')
+  const items = []
+  for (let dow = 1; dow <= 7; dow++)
+    for (const type of ['breakfast', 'lunch', 'snack', 'dinner'])
+      items.push({ dayOfWeek: dow, mealType: type, sortOrder: items.length,
+        description: pick(FOODS[type], dow + 1).map((x) => x[0]).join(', '), recommendedQuantity: type === 'snack' ? '1 porsiyon' : '1 tabak' })
+  await call('POST', '/api/v1/nutrition-plan-templates', { token: dietitian.token, body: { title, dailyCaloriesTargetKcal: 1800, dailyWaterTargetMl: 2500, items } })
+  console.log(`şablon eklendi: ${title}`)
+}
+
+async function seedApplicants() {
+  for (const a of APPLICANTS) {
+    const exists = sql(`SELECT count(*) FROM users WHERE email = upper(${lit(a.email)})`) !== '0'
+    if (exists) { console.log(`başvuru zaten var: ${a.name}`); continue }
+    await call('POST', '/api/v1/dietitians/apply', { body: { email: a.email, password: PASSWORD, displayName: a.name, licenseInfo: a.license } })
+    markVerified(a.email) // e-posta doğrulandı, uzman onayı bekliyor
+    console.log(`bekleyen uzman başvurusu: ${a.name}`)
+  }
+}
+
+async function seedRequesters(dietitian) {
+  for (const r of REQUESTERS) {
+    const client = await ensureClient(r)
+    const rels = (await all('/api/v1/dietitian-relationships', client.token)).items
+    if (rels.length) { console.log(`  bağlantı talebi zaten var (${rels[0].status})`); continue }
+    await call('POST', '/api/v1/dietitian-relationships', { token: client.token, body: { dietitianId: dietitian.profileId } })
+    console.log('  bekleyen bağlantı talebi oluşturuldu')
+  }
+}
+
 const dietitian = await ensureDietitian()
 for (const [index, profile] of CLIENTS.entries()) {
   const client = await ensureClient(profile)
@@ -216,5 +308,12 @@ for (const [index, profile] of CLIENTS.entries()) {
     if (labs.status === 200 && labs.data.totalCount > 0) console.log('  tahlil zaten var, atlandı')
     else { await shareLabs(client, relationshipId); await seedLab(dietitian, clientId, index); console.log('  tahlil eklendi') }
   } catch (error) { console.log(`  tahlil atlandı (${error.message.slice(0, 200)})`) }
+  if (index === 0) {
+    try { await seedLabHistory(dietitian, clientId); await uploadLabPdfs(client) }
+    catch (error) { console.log(`  tahlil demosu eksik kaldı (${error.message.slice(0, 300)})`) }
+  }
 }
+await seedTemplate(dietitian)
+await seedApplicants()
+await seedRequesters(dietitian)
 console.log(`\nŞifre (tüm demo hesaplar): ${PASSWORD}`)
